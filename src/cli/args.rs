@@ -5,7 +5,7 @@ use clap::{Args, Parser, Subcommand};
 pub(crate) const DEFAULT_TRACES_URL: &str = "http://127.0.0.1:10428";
 
 /// `trail`: one local history CLI over traces, sessions, gates, workers,
-/// ledger rows, and Commons wakes (ADR-0056).
+/// ledger rows, and Commons wakes.
 #[derive(Debug, Parser)]
 #[command(
     name = "trail",

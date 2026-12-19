@@ -16,7 +16,14 @@ pub fn parse_assert_rules(text: &str) -> Result<Vec<AssertRule>> {
             .map(|item| serde_json::from_value::<AssertRule>(item).map_err(TrailError::from))
             .collect::<Result<Vec<_>>>()?,
         Value::Object(mut object) => match object.remove("checks") {
-            Some(checks) => serde_json::from_value::<Vec<AssertRule>>(checks)?,
+            Some(checks) => {
+                if let Some((unknown, _)) = object.iter().next() {
+                    return Err(TrailError::Validation(format!(
+                        "unknown field `{unknown}` in assert suite wrapper"
+                    )));
+                }
+                serde_json::from_value::<Vec<AssertRule>>(checks)?
+            }
             None => vec![serde_json::from_value::<AssertRule>(Value::Object(object))?],
         },
         _ => {

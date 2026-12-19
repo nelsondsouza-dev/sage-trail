@@ -25,6 +25,7 @@ const MAX_ASSERT_EVENTS: usize = 5_000;
 
 /// A single assertion rule read from a JSON spec.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AssertRule {
     #[serde(default)]
     pub name: String,
@@ -49,6 +50,7 @@ pub type AssertSpec = AssertRule;
 
 /// Declarative expectations attached to an [`AssertRule`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExpectSpec {
     #[serde(default)]
     pub distinct: Option<String>,

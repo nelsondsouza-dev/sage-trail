@@ -11,7 +11,7 @@ target/
 .env
 .env.*
 tokens/
-sessions/
+/sessions/
 *.secret
 *.key
 *.pem

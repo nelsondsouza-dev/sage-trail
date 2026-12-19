@@ -82,7 +82,7 @@ fn distinct_spec(gte: i64) -> String {
                     "distinct": "resource_attr:service.name",
                     "gte": {gte}
                 }},
-                "why": "ADR-0056 requires three harness services per traced run"
+                "why": "requires three harness services per traced run"
             }}"#
     )
 }
@@ -240,5 +240,29 @@ fn max_p99_ms_fails_without_latency_samples() -> Result<()> {
 
     let report = evaluate_assert_file(&archive, &spec, None, NOW_MS)?;
     assert_eq!(report.overall, AssertStatus::Failed);
+    Ok(())
+}
+
+#[test]
+fn unknown_expect_field_is_rejected() -> Result<()> {
+    let archive = archive_with_three_services()?;
+    let dir = tempfile::tempdir()?;
+    let spec = write_spec(
+        dir.path(),
+        "typo.json",
+        r#"{
+                "name": "misspelled bound",
+                "source": "span",
+                "expect": { "count_gtee": 100 },
+                "why": "unknown expect fields must fail closed"
+            }"#,
+    )?;
+
+    match evaluate_assert_file(&archive, &spec, None, NOW_MS) {
+        Err(crate::error::TrailError::Json(err)) => {
+            assert!(err.to_string().contains("count_gtee"), "{err}");
+        }
+        other => panic!("expected json unknown-field error, got {other:?}"),
+    }
     Ok(())
 }

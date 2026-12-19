@@ -587,6 +587,23 @@ fn assert_exit_codes_pass_fail_unreachable_and_missing_why() {
         "missing-why error should name the why field:\n{}",
         out.stderr
     );
+
+    let unknown_field = write_spec(
+        "typo.json",
+        &json!({
+            "name": "misspelled expect key",
+            "source": "worker_run",
+            "expect": {"count_gtee": 999},
+            "why": "misspelled bound must exit 2 instead of silently passing"
+        }),
+    );
+    let out = run_trail(&fx.db, false, &["assert".to_owned(), p(&unknown_field)]);
+    out.expect_code(2, "trail assert (unknown expect field)");
+    assert!(
+        out.stderr.contains("count_gtee"),
+        "unknown-field error should name count_gtee:\n{}",
+        out.stderr
+    );
 }
 
 fn sqlite_counts(path: &Path) -> (i64, i64, i64) {
