@@ -1,78 +1,84 @@
 # sage-trail
 
-`sage-trail` is a local-only history CLI (`trail` binary, ADR-0056) that
-archives, indexes, queries, diffs, asserts, searches, and backs up one
-permanent SQLite history over traces, agent sessions, gate runs, worker
-runs, usage-ledger rows, and Commons wakes — answering *what happened, why,
-and what did it cost* without ever modifying an upstream store or opening a
-listening socket.
-
-- **Permanent archive** — `~/.sage/data/trail.sqlite` (WAL, `0o600`) holding
-  `events`, gzip-compressed `session_blobs`, an FTS5 `session_fts` index, and
-  `ingest_cursors`; ingestion is idempotent on stable `Event.id`.
-- **Secret-safe storage** — session payloads are scrubbed before compression
-  and indexing (`[REDACTED:<sha256-first-8>]`); `events.attrs` persists only
-  an allow-list of identifying keys, never free-text bodies.
-- **Honest accounting** — unknown cost is `NULL` / `"unknown"`, never `0`;
-  `stats` reports exact `p50`/`p90`/`p99`/`max` latency and cost.
-- **Fail-closed assertions** — `trail assert` exits `0` (pass), `1`
-  (assertion failed), or `2` (required source unreachable or invalid).
+`sage-trail` is a local history CLI (`trail`) that archives, indexes, searches, diffs, asserts, and backs up operational records from traces, sessions, gate runs, worker runs, and usage databases into one SQLite file. It never opens a listening socket and always opens upstream SQLite databases read-only.
 
 ```mermaid
-%%{init: {"theme": "base", "themeVariables": {"fontFamily": "Berkeley Mono, JetBrains Mono, IBM Plex Mono, ui-monospace, Consolas, monospace", "primaryColor": "#fafaf7", "primaryTextColor": "#1a1a1a", "primaryBorderColor": "#1a1a1a", "lineColor": "#3a3a3a", "secondaryColor": "#efefe7", "tertiaryColor": "#e2e2da"}}}%%
 flowchart LR
-  CLI[trail CLI] --> ING[run_index adapters + Scrubber]
-  VT[VictoriaTraces loopback] --> ING
-  GL[Gate logs + index.jsonl] --> ING
-  WK[workers result.json] --> ING
-  SS[Session JSONL + opencode.db] --> ING
-  LD[usage.sqlite read-only] --> ING
-  CM[commons.db wakes] --> ING
-  ING --> ARC[(trail.sqlite events, blobs, cursors)]
-  CLI --> READ[Query, search, assert fast fail-closed]
-  CLI --> BAK[Backup VACUUM INTO + verify + prune]
+  CLI[trail CLI] --> ING[Ingest adapters and Scrubber]
+  VT[Loopback traces] --> ING
+  GL[Gate logs] --> ING
+  WK[Worker results] --> ING
+  SS[Session JSONL and opencode] --> ING
+  LD[Usage ledger read-only] --> ING
+  CM[Commons wakes read-only] --> ING
+  ING --> ARC[(trail.sqlite WAL)]
+  CLI --> READ[Query, search, assert]
+  CLI --> BAK[Backup VACUUM INTO]
   READ --> ARC
   BAK --> ARC
 ```
 
 ## Quick start
 
+Build the binary and run the local test suite:
+
 ```sh
-cargo build --release            # builds the `trail` binary (src/bin/trail.rs)
-# 1. Refresh the archive from every configured source (idempotent):
-./target/release/trail index
-# 2. Inspect recent history:
-./target/release/trail list --source span --since 24h --limit 20
-./target/release/trail show <run-id>
-# 3. Find a session phrase and measure cost/latency:
-./target/release/trail search "unique phrase"
-./target/release/trail stats --by model --since 7d
-# 4. Compare two runs and gate on declarative bounds:
-./target/release/trail diff <id-a> <id-b>
-./target/release/trail assert checks.json        # exit 0 / 1 / 2
-# 5. Verify secrets never persisted, and snapshot the archive:
-./target/release/trail doctor
-./target/release/trail backup --to ~/backups --keep 7
+cargo build --bin trail
+CARGO_BUILD_JOBS=1 cargo test -- --test-threads=1
 ```
 
-Global flags: `--db <PATH>` (env `TRAIL_DB`, default
-`~/.sage/data/trail.sqlite`) and `--json` (JSON on stdout instead of tables).
-All eleven subcommands: `index`, `list`, `show`, `tail`, `grep`, `stats`,
-`diff`, `assert`, `search`, `backup`, `doctor`. See
-[CLI and storage reference](docs/reference/cli-and-storage.md).
+Create a temporary workspace, ingest a local fixture, search sessions, run a declarative assertion, and take a verified backup:
+
+```sh
+TRAIL_TMP="$(mktemp -d)"
+DB="$TRAIL_TMP/trail.sqlite"
+mkdir -p "$TRAIL_TMP/tokens" "$TRAIL_TMP/workers/run-a" "$TRAIL_TMP/claude"
+
+cat > "$TRAIL_TMP/workers/run-a/result.json" <<'EOF'
+{"id":"run-a","mode":"worker","model":"demo-model","exit_code":0,"wall_s":0.25,"est_cost_usd":0.0035,"started_at":"2026-12-19T10:00:00Z","agent_id":"agent-a","tokens":{"input":10,"output":5,"cached":2}}
+EOF
+cat > "$TRAIL_TMP/claude/session.jsonl" <<'EOF'
+{"type":"user","sessionId":"demo-session","timestamp":"2026-12-19T10:02:00Z","message":{"role":"user","content":"remember zebra-lantern finds the archive"}}
+EOF
+
+./target/debug/trail --db "$DB" index \
+  --traces-url http://127.0.0.1:1 \
+  --gate-logs-dir "$TRAIL_TMP/none" --workers-dir "$TRAIL_TMP/workers" \
+  --claude-root "$TRAIL_TMP/claude" --codex-root "$TRAIL_TMP/none" \
+  --opencode-db "$TRAIL_TMP/none.db" --usage-db "$TRAIL_TMP/none.sqlite" \
+  --commons-db "$TRAIL_TMP/none.db" --tokens-dir "$TRAIL_TMP/tokens"
+
+./target/debug/trail --db "$DB" search zebra-lantern
+./target/debug/trail --db "$DB" stats --by model --since 30d
+./target/debug/trail --db "$DB" backup --to "$TRAIL_TMP/backups" --keep 7
+rm -rf "$TRAIL_TMP"
+```
+
+## Capabilities
+
+- Permanent SQLite WAL archive (`~/.sage/data/trail.sqlite`, mode `0600`) with idempotent `INSERT OR IGNORE` ingestion and byte-offset/rowid cursors.
+- Secret scrubbing (`[REDACTED:<sha256-first-8>]`) before gzip compression and FTS5 indexing, paired with a strict `events.attrs` allow-list and `trail doctor` leak checks.
+- Nullable nano-USD cost tracking that reports unknown costs as `"unknown"` rather than `$0`, plus exact `p50`/`p90`/`p99`/`max` latency percentiles.
+- Fail-closed declarative assertions (`trail assert`) exiting `0` on pass, `1` on failed check, and `2` on invalid specs, unknown JSON fields, or unreachable live trace endpoints.
+
+## Development and checks
+
+Run the local CI script before opening a pull request:
+
+```sh
+./scripts/ci.sh
+```
+
+All changes to `main` go through a pull request reviewed by `@nelsondsouza-dev` (`.github/CODEOWNERS`).
 
 ## Docs
 
-- [Documentation index](docs/index.md) — Diátaxis entry point (tutorials,
-  how-to guides, reference, explanation).
-- [Knowledge map](docs/knowledge-map/) — the
-  [end-to-end summary](docs/knowledge-map/sage-trail-summary.md) and the
-  [4-view knowledge map](docs/knowledge-map/sage-trail-knowledge-map.md).
-- [`SPEC.md`](SPEC.md) is the ADR-0056 specification; `Cargo.toml` declares
-  package `sage-trail` `0.1.0` with library `sage_trail` and binary `trail`.
+- [Documentation index](docs/index.md)
+- [Tutorials](docs/tutorials/index.md): [Walkthrough](docs/tutorials/learn-sage-trail.md)
+- [How-to guides](docs/how-to/index.md): [Ingest and search](docs/how-to/how-to-ingest-sessions-and-search.md), [Retention and redaction](docs/how-to/how-to-enforce-retention-and-redaction.md)
+- [Reference](docs/reference/index.md): [CLI and storage](docs/reference/cli-and-storage.md)
+- [Explanation](docs/explanation/index.md): [Architecture and design](docs/explanation/architecture-and-design.md)
 
-## License & Attribution
+## License
 
-Licensed under the [Apache License, Version 2.0](LICENSE) with mandatory
-attribution preserved in [`NOTICE`](NOTICE) — Copyright 2026 Nelson D'Souza
-(Dsouza Data Labs).
+Licensed under the [Apache License, Version 2.0](LICENSE) with attribution preserved in [NOTICE](NOTICE).

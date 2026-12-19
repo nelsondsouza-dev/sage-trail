@@ -1,12 +1,5 @@
 # Explanation
 
-Explanation pages are understanding-oriented: they discuss the design and
-trade-offs behind `sage-trail`.
+Explanation pages discuss why `sage-trail` stays strictly local, how idempotent cursors and scrub-before-index ordering protect integrity, and which SQLite WAL tradeoffs shape the archive.
 
-- [Architecture and invariants](architecture-and-invariants.md) — the
-  local-only boundary, idempotent ingestion keyed on stable event ids,
-  scrub-before-compress-then-index ordering, honest unknown-cost accounting,
-  fail-closed assertions, and the verified online backup.
-
-For step-by-step procedures see the [how-to guides](../how-to/index.md); for
-flags and schema see the [reference](../reference/index.md).
+- [Architecture and design](architecture-and-design.md)
