@@ -24,8 +24,9 @@ impl TrailArchive {
         std::fs::create_dir_all(dest_dir)?;
 
         // Hold the connection lock across path allocation, snapshot, vacuum,
-        // and verification so concurrent callers never collide or drift counts.
-        let (backup_path, verified_counts) = {
+        // verification, and pruning so concurrent callers never collide, drift
+        // counts, or delete an in-flight snapshot.
+        let (backup_path, verified_counts, pruned_count) = {
             let conn = self.lock_conn()?;
             let expected = counts_from_conn(&conn)?;
             let backup_path = allocate_backup_path(dest_dir, now_ms)?;
@@ -36,9 +37,9 @@ impl TrailArchive {
                     return Err(error);
                 }
             };
-            (backup_path, verified)
+            let pruned_count = prune_old_backups(dest_dir, keep_max)?;
+            (backup_path, verified, pruned_count)
         };
-        let pruned_count = prune_old_backups(dest_dir, keep_max)?;
 
         Ok(BackupReport {
             backup_path,
@@ -49,18 +50,24 @@ impl TrailArchive {
 }
 
 fn allocate_backup_path(dest_dir: &Path, now_ms: i64) -> Result<PathBuf> {
-    let mut backup_path = dest_dir.join(format!("trail-{now_ms}.sqlite"));
-    let mut suffix = 1usize;
-    while backup_path.exists() {
-        backup_path = dest_dir.join(format!("trail-{now_ms}-{suffix}.sqlite"));
-        suffix += 1;
-        if suffix > 10_000 {
-            return Err(TrailError::Validation(
-                "could not allocate a unique backup filename".into(),
-            ));
+    let mut max_suffix: Option<usize> = None;
+    for entry in std::fs::read_dir(dest_dir)? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        if let Some((stamp, suffix)) = parse_backup_key(&name) {
+            if stamp == now_ms {
+                max_suffix = Some(max_suffix.map_or(suffix, |cur| cur.max(suffix)));
+            }
         }
     }
-    Ok(backup_path)
+    match max_suffix {
+        None => Ok(dest_dir.join(format!("trail-{now_ms}.sqlite"))),
+        Some(suffix) => {
+            let next_suffix = suffix.checked_add(1).ok_or_else(|| {
+                TrailError::Validation("could not allocate a unique backup filename".into())
+            })?;
+            Ok(dest_dir.join(format!("trail-{now_ms}-{next_suffix}.sqlite")))
+        }
+    }
 }
 
 fn vacuum_and_verify(

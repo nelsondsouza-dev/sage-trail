@@ -475,15 +475,29 @@ fn concurrent_backup_to_allocates_unique_names_and_prunes_base_before_suffix() -
             .map(|handle| handle.join().expect("backup thread"))
             .collect()
     });
+    let mut allocated = std::collections::BTreeSet::new();
     for report in &reports {
-        assert!(report.is_ok(), "unexpected backup error: {report:?}");
+        let report = report
+            .as_ref()
+            .unwrap_or_else(|error| panic!("unexpected backup error: {error:?}"));
+        assert!(
+            allocated.insert(report.backup_path.clone()),
+            "duplicate backup path allocated: {:?}",
+            report.backup_path
+        );
     }
-    let concurrent_left: Vec<String> = std::fs::read_dir(&dest)?
+    let mut concurrent_left: Vec<String> = std::fs::read_dir(&dest)?
         .filter_map(std::result::Result::ok)
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(concurrent_left.len(), 2);
-    assert!(!concurrent_left.contains(&"trail-5000.sqlite".to_owned()));
+    concurrent_left.sort();
+    assert_eq!(
+        concurrent_left,
+        vec![
+            "trail-5000-2.sqlite".to_owned(),
+            "trail-5000-3.sqlite".to_owned(),
+        ]
+    );
 
     let ordered = dir.path().join("ordered");
     std::fs::create_dir_all(&ordered)?;
@@ -494,5 +508,42 @@ fn concurrent_backup_to_allocates_unique_names_and_prunes_base_before_suffix() -
     assert!(!ordered.join("trail-5000.sqlite").exists());
     assert!(ordered.join("trail-5000-1.sqlite").exists());
     assert!(ordered.join("trail-5000-2.sqlite").exists());
+    Ok(())
+}
+
+#[test]
+fn backup_allocation_is_monotonic_per_timestamp_and_rejects_overflow() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let archive = TrailArchive::open(&dir.path().join("trail.sqlite"))?;
+    archive.insert_event(&sample_event("e1", 1000))?;
+
+    let dest = dir.path().join("backups");
+    std::fs::create_dir_all(&dest)?;
+    std::fs::write(dest.join("unrelated.txt"), b"ignore")?;
+    std::fs::write(dest.join("trail-4000.sqlite"), b"older")?;
+    std::fs::write(dest.join("trail-5000-2.sqlite"), b"s2")?;
+    std::fs::write(dest.join("trail-5000-1.sqlite"), b"s1")?;
+
+    let other_stamp = archive.backup_to(&dest, 10, 6000)?;
+    assert_eq!(
+        other_stamp.backup_path.file_name().and_then(|n| n.to_str()),
+        Some("trail-6000.sqlite")
+    );
+    let same_stamp = archive.backup_to(&dest, 10, 5000)?;
+    assert_eq!(
+        same_stamp.backup_path.file_name().and_then(|n| n.to_str()),
+        Some("trail-5000-3.sqlite")
+    );
+
+    let overflow_dir = dir.path().join("overflow");
+    std::fs::create_dir_all(&overflow_dir)?;
+    std::fs::write(
+        overflow_dir.join(format!("trail-5000-{}.sqlite", usize::MAX)),
+        b"max",
+    )?;
+    let err = archive
+        .backup_to(&overflow_dir, 2, 5000)
+        .expect_err("usize::MAX suffix must fail");
+    assert!(matches!(err, crate::error::TrailError::Validation(_)));
     Ok(())
 }
