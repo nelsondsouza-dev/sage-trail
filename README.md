@@ -18,6 +18,27 @@ flowchart LR
   BAK --> ARC
 ```
 
+## Install
+
+**Homebrew (macOS Apple Silicon & Linux):**
+
+```sh
+brew tap nelsondsouza-dev/tap
+brew install sage-trail
+```
+
+**Prebuilt binaries:** Download the archive for your platform and verify it with `SHA256SUMS.txt` on the [GitHub Releases](https://github.com/nelsondsouza-dev/sage-trail/releases) page.
+
+**Cargo:**
+
+```sh
+cargo binstall sage-trail
+# or build from source:
+cargo install --git https://github.com/nelsondsouza-dev/sage-trail sage-trail
+```
+
+(Once published on crates.io, `cargo install sage-trail` will also work.)
+
 ## Quick start
 
 Build the binary and run the local test suite:
