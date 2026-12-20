@@ -165,8 +165,38 @@ fn prune_to_cap(
     }
 }
 
+fn legacy_tables(conn: &Connection) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT name FROM sqlite_master \
+         WHERE type = 'table' AND name IN ('session_events', 'spans', 'session_files', 'cursors') \
+         ORDER BY name",
+    )?;
+    let mapped = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    let mut names = Vec::new();
+    for row in mapped {
+        names.push(row?);
+    }
+    Ok(names)
+}
+
+fn reject_legacy_over_cap(conn: &Connection, cap: u64) -> Result<()> {
+    if measure(conn)?.live_bytes <= cap {
+        return Ok(());
+    }
+    let legacy = legacy_tables(conn)?;
+    if legacy.is_empty() {
+        return Ok(());
+    }
+    Err(TrailError::Validation(format!(
+        "archive exceeds retention_bytes_max ({cap}) and contains legacy v1 tables ({}); \
+         rotate the archive or raise retention_bytes_max before pruning",
+        legacy.join(", ")
+    )))
+}
+
 fn vacuum_and_check(conn: &Connection, db: &Path, cap: u64) -> Result<u64> {
-    if measure(conn)?.freelist_count > 0 {
+    let stats = measure(conn)?;
+    if stats.live_bytes <= cap && stats.freelist_count > 0 {
         conn.execute_batch("VACUUM")?;
     }
     conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
@@ -192,6 +222,7 @@ pub fn enforce(
     let mut passes = 0_u32;
     {
         let mut conn = archive.lock_conn()?;
+        reject_legacy_over_cap(&conn, retention.bytes_max)?;
         if let Some(days_max) = retention.days_max {
             let (events, blobs) = prune_by_age(&mut conn, now_ms, days_max)?;
             if events > 0 {

@@ -187,3 +187,166 @@ fn unachievable_cap_fails_closed_with_retention_cap() -> Result<()> {
     assert_eq!(archive.table_counts()?.events, 0);
     Ok(())
 }
+
+fn freelist_count(archive: &TrailArchive) -> Result<i64> {
+    let conn = archive.lock_conn()?;
+    Ok(super::measure(&conn)?.freelist_count)
+}
+
+#[test]
+fn unachievable_cap_skips_futile_vacuum() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("trail.sqlite");
+    let archive = TrailArchive::open(&db)?;
+    for index in 0..4_i64 {
+        let payload = incompressible_payload(index, 24 * 1024);
+        seed_with_fts(
+            &archive,
+            &format!("e{index}"),
+            NOW_MS - 10 + index,
+            &payload,
+            "t",
+        )?;
+    }
+    let err = enforce(
+        &archive,
+        &db,
+        NOW_MS,
+        Retention {
+            bytes_max: 1,
+            days_max: None,
+        },
+    )
+    .expect_err("cap of 1 byte must fail closed");
+    assert!(
+        matches!(err, TrailError::RetentionCap { footprint, cap: 1 } if footprint > 1),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(archive.table_counts()?.events, 0);
+    assert!(
+        freelist_count(&archive)? > 0,
+        "futile VACUUM must be skipped"
+    );
+    Ok(())
+}
+
+#[test]
+fn exact_live_bytes_cap_runs_vacuum_to_reclaim_freelist() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("trail.sqlite");
+    let archive = TrailArchive::open(&db)?;
+    for index in 0..4_i64 {
+        let payload = incompressible_payload(index, 24 * 1024);
+        seed_with_fts(
+            &archive,
+            &format!("e{index}"),
+            NOW_MS - 10 + index,
+            &payload,
+            "t",
+        )?;
+    }
+    let mut conn = archive.lock_conn()?;
+    super::delete_oldest_batch(&mut conn, 3)?;
+    let stats = super::measure(&conn)?;
+    assert!(stats.freelist_count > 0);
+    assert!(footprint_bytes(&db)? > stats.live_bytes);
+    let after = super::vacuum_and_check(&conn, &db, stats.live_bytes)?;
+    assert!(
+        after <= stats.live_bytes,
+        "after={after}, live={}",
+        stats.live_bytes
+    );
+    assert_eq!(super::measure(&conn)?.freelist_count, 0);
+    Ok(())
+}
+
+#[test]
+fn legacy_v1_tables_refuse_pruning_over_cap_and_allow_under_cap() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("trail.sqlite");
+    let archive = TrailArchive::open(&db)?;
+    seed(&archive, "e0", NOW_MS - 2, "payload-0")?;
+    seed(&archive, "e1", NOW_MS - 1, "payload-1")?;
+    let payload = incompressible_payload(7, 128 * 1024);
+    let conn = archive.lock_conn()?;
+    conn.execute_batch(
+        "CREATE TABLE spans (id TEXT PRIMARY KEY); \
+         CREATE TABLE session_events (id TEXT PRIMARY KEY, body TEXT);",
+    )?;
+    conn.execute("INSERT INTO session_events VALUES ('s1', ?1)", [&payload])?;
+    drop(conn);
+    let err = enforce(
+        &archive,
+        &db,
+        NOW_MS,
+        Retention {
+            bytes_max: 16 * 1024,
+            days_max: None,
+        },
+    )
+    .expect_err("legacy v1 archive over cap must refuse pruning");
+    let message = err.to_string();
+    assert!(
+        message.contains("legacy v1 tables (session_events, spans)") && message.contains("16384"),
+        "unexpected message: {message}"
+    );
+    assert_eq!(archive.table_counts()?.events, 2);
+
+    let exact = live_bytes(&archive)?;
+    let schema_before = super::pragma_i64(&*archive.lock_conn()?, "schema_version")?;
+    let report = enforce(
+        &archive,
+        &db,
+        NOW_MS,
+        Retention {
+            bytes_max: exact,
+            days_max: None,
+        },
+    )?;
+    assert_eq!(report.events_deleted, 0);
+    assert_eq!(archive.table_counts()?.events, 2);
+    assert_eq!(
+        super::pragma_i64(&*archive.lock_conn()?, "schema_version")?,
+        schema_before,
+        "zero-freelist archive must skip VACUUM"
+    );
+    Ok(())
+}
+
+#[test]
+fn legacy_v1_tables_refuse_before_age_pruning_and_preserve_rows() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("trail.sqlite");
+    let archive = TrailArchive::open(&db)?;
+    seed(&archive, "old", NOW_MS - 10 * 86_400_000, "old-payload")?;
+    seed(&archive, "fresh", NOW_MS - 1_000, "fresh-payload")?;
+    let payload = incompressible_payload(11, 1024 * 1024);
+    let conn = archive.lock_conn()?;
+    conn.execute_batch("CREATE TABLE session_events (id TEXT PRIMARY KEY, body TEXT);")?;
+    conn.execute("INSERT INTO session_events VALUES ('s1', ?1)", [&payload])?;
+    drop(conn);
+    drop(archive);
+
+    let archive = TrailArchive::open(&db)?;
+    let err = enforce(
+        &archive,
+        &db,
+        NOW_MS,
+        Retention {
+            bytes_max: 512 * 1024,
+            days_max: Some(7),
+        },
+    )
+    .expect_err("legacy v1 archive over cap must refuse before age pruning");
+    assert!(
+        matches!(err, TrailError::Validation(ref m) if m.contains("legacy v1 tables (session_events)")),
+        "unexpected error: {err:?}"
+    );
+    drop(archive);
+
+    let reopened = TrailArchive::open(&db)?;
+    assert!(reopened.get_event("old")?.is_some(), "old event lost");
+    assert!(reopened.get_event("fresh")?.is_some(), "fresh event lost");
+    assert_eq!(reopened.table_counts()?.session_blobs, 2, "blobs lost");
+    Ok(())
+}
