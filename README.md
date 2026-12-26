@@ -2,6 +2,8 @@
 
 `sage-trail` is a local history CLI (`trail`) that archives, indexes, searches, diffs, asserts, and backs up operational records from traces, sessions, gate runs, worker runs, and usage databases into one SQLite file. It never opens a listening socket and always opens upstream SQLite databases read-only.
 
+This is one of the tools I built for Sage, my personal assistant. [How Sage works](https://www.nelsondsouza.dev/work/sage).
+
 ```mermaid
 flowchart LR
   CLI[trail CLI] --> ING[Ingest adapters and Scrubber]
